@@ -64,17 +64,243 @@ const functions = getFunctions(app, 'us-central1');
   }
 })();
 
-const startPlaythroughFn = httpsCallable(functions, 'startPlaythrough');
-const resumePlaythroughFn = httpsCallable(functions, 'resumePlaythrough');
-const submitChoiceFn = httpsCallable(functions, 'submitChoice');
-const sellStockFn = httpsCallable(functions, 'sellStock');
-const sellLifeGameInvestmentPropertyFn = httpsCallable(functions, 'sellLifeGameInvestmentProperty');
-const sellLifeGameInterestInvestmentFn = httpsCallable(functions, 'sellLifeGameInterestInvestment');
-const craftDiyItemFn = httpsCallable(functions, 'craftDiyItem');
-const sellDiyItemFn = httpsCallable(functions, 'sellDiyItem');
+// ------------------------------------------------------------
+// 브라우저 판정(2026-12-21 전환) - 혼자 하는 판은 서버를 부르지 않고 이 브라우저에서
+// 판정한다(engine/life-session.js, 원본은 비공개 functions/). 진행 상황은 이 기기의
+// localStorage에만 저장한다. 서버는 갤러리 공유·주식 매도/판 종료 때만 부르고,
+// 받은 기록(시드+행동)을 처음부터 다시 계산해 맞을 때만 공용 값에 반영한다.
+// 멀티플레이 판은 참가자 동기화가 필요해 기존 서버 판정(legacy*)을 그대로 쓴다.
+// ------------------------------------------------------------
+const legacyStartPlaythroughFn = httpsCallable(functions, 'startPlaythrough');
+const legacyResumePlaythroughFn = httpsCallable(functions, 'resumePlaythrough');
+const legacySubmitChoiceFn = httpsCallable(functions, 'submitChoice');
+const legacySellStockFn = httpsCallable(functions, 'sellStock');
+const legacySellPropertyFn = httpsCallable(functions, 'sellLifeGameInvestmentProperty');
+const legacySellInterestFn = httpsCallable(functions, 'sellLifeGameInterestInvestment');
+const legacyCraftDiyItemFn = httpsCallable(functions, 'craftDiyItem');
+const legacySellDiyItemFn = httpsCallable(functions, 'sellDiyItem');
+const legacyRollDiceFn = httpsCallable(functions, 'rollDice');
+const legacyShareToGalleryFn = httpsCallable(functions, 'shareToGallery');
 const reportStolenVehicleFn = httpsCallable(functions, 'reportStolenVehicle');
-const rollDiceFn = httpsCallable(functions, 'rollDice');
-const shareToGalleryFn = httpsCallable(functions, 'shareToGallery');
+const reportLifeGamePlaythroughFn = httpsCallable(functions, 'reportLifeGamePlaythrough');
+const reportLifeGameStockMovesFn = httpsCallable(functions, 'reportLifeGameStockMoves');
+
+const LIFE_ENGINE_VERSION = '20261221a';
+const STOCK_STATIC_BASE = 'https://storage.googleapis.com/soop-stock-market-fanpage-public/stock-market/v1/';
+const LOCAL_PLAY_KEY_PREFIX = 'slgLocalPlay:';
+const LOCAL_PLAYER_MARK_PREFIX = 'slgPlayerMarked:';
+let lifeSessionModulePromise = null;
+let localGame = null; // { session, uid }
+
+function loadLifeSessionModule() {
+  if (!lifeSessionModulePromise) {
+    lifeSessionModulePromise = import('./engine/life-session.js?v=' + LIFE_ENGINE_VERSION)
+      .then((m) => m.default)
+      .catch((e) => { lifeSessionModulePromise = null; throw e; });
+  }
+  return lifeSessionModulePromise;
+}
+function localPlayKey(uid) { return LOCAL_PLAY_KEY_PREFIX + uid; }
+function readLocalSnapshot(uid) {
+  try { return JSON.parse(localStorage.getItem(localPlayKey(uid)) || 'null'); } catch (e) { return null; }
+}
+function saveLocalGame() {
+  if (!localGame) return;
+  const snap = localGame.session.snapshot();
+  const play = localGame.session.getPlay();
+  const value = Object.assign(snap, {
+    summary: play ? { streamerName: play.streamerName, stageIndex: play.stageIndex, completed: !!play.completed, galleryEntryId: play.galleryEntryId || null } : null,
+    reportedStocks: localGame.reportedStocks || []
+  });
+  try {
+    localStorage.setItem(localPlayKey(localGame.uid), JSON.stringify(value));
+  } catch (e) {
+    console.error('진행 저장 실패(브라우저 저장 공간):', e);
+    showToast('⚠️ 이 브라우저에 진행 상황을 저장하지 못했어요');
+  }
+}
+function newSeed() {
+  const a = new Uint32Array(1);
+  crypto.getRandomValues(a);
+  return a[0];
+}
+// 공용 값 스냅샷 - 판 시작 때 한 번 읽어 판 내내 쓴다(서버 재계산도 같은 값을 쓴다).
+// 공개 정적 파일(2026-12-21) - 갤러리 최근 30건·역대 기록·후기·세계관·플레이한 유저 수를
+// 서버 생성기(lifeStaticPublisher.js)가 만든 파일 하나로 받는다. 파일이 없으면 RTDB로 돌아간다.
+const LIFE_STATIC_BASE = 'https://storage.googleapis.com/soop-stock-market-fanpage-public/life-game/v1/';
+let lifeMetaPromise = null;
+let lifeMetaAt = 0;
+let lifeMetaLeaderboard = null;
+function fetchLifeMeta(force) {
+  if (!force && lifeMetaPromise && Date.now() - lifeMetaAt < 30000) return lifeMetaPromise;
+  lifeMetaAt = Date.now();
+  lifeMetaPromise = fetch(LIFE_STATIC_BASE + 'meta.json?t=' + Math.floor(Date.now() / 30000))
+    .then((r) => (r.ok ? r.json() : null))
+    .then((m) => (m && m.v === 1 ? m : null))
+    .catch(() => null);
+  return lifeMetaPromise;
+}
+async function fetchLifeGalleryFile(entryId) {
+  try {
+    const r = await fetch(LIFE_STATIC_BASE + 'gallery/' + encodeURIComponent(entryId) + '.json');
+    return r.ok ? await r.json() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function loadLifeWorld() {
+  const meta = await fetchLifeMeta();
+  if (meta && meta.world) {
+    return Object.assign({}, meta.world, { streamerNames: (allStocks || []).map((s) => s.name).filter(Boolean) });
+  }
+  const pick = async (path) => {
+    try { const snap = await get(ref(db, path)); return snap.val(); } catch (e) { return null; }
+  };
+  const [worldStateRaw, occupationGauge, stockInvestorCount, prankSetters] = await Promise.all([
+    pick('lifeGame/worldState'), pick('lifeGame/occupationGauge'), pick('lifeGame/stockInvestorCount'), pick('lifeGame/recentPrankSetters')
+  ]);
+  const worldState = {};
+  Object.keys(worldStateRaw || {}).forEach((k) => {
+    if (worldStateRaw[k] && typeof worldStateRaw[k].rate === 'number') worldState[k] = { rate: worldStateRaw[k].rate };
+  });
+  return {
+    worldState,
+    occupationGauge: occupationGauge || {},
+    stockInvestorCount: typeof stockInvestorCount === 'number' ? stockInvestorCount : 0,
+    prankSetters: Array.isArray(prankSetters) ? prankSetters : [],
+    streamerNames: (allStocks || []).map((s) => s.name).filter(Boolean)
+  };
+}
+async function fetchStockQuote(stockId) {
+  const res = await fetch(STOCK_STATIC_BASE + 'spark/' + encodeURIComponent(stockId) + '.json?m=' + Math.floor(Date.now() / 30000));
+  if (!res.ok) throw Object.assign(new Error('존재하지 않는 종목입니다.'), { code: 'invalid-argument' });
+  const val = await res.json();
+  return { price: Number(val.price), frozen: !!val.frozenAt };
+}
+// 플레이한 유저 수 - 이 기기에서 처음 판을 시작할 때 한 번만 쓴다(서버 트리거가 센다).
+function markLifeGamePlayer(uid) {
+  const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '');
+  const markKey = LOCAL_PLAYER_MARK_PREFIX + uid;
+  if (localStorage.getItem(markKey) === today) return;
+  set(ref(db, 'lifeGame/players/' + uid), { d: Number(today) })
+    .then(() => { try { localStorage.setItem(markKey, today); } catch (e) {} })
+    .catch((e) => console.warn('플레이 기록 실패:', e && e.code));
+}
+function lifeSessionActionAt() {
+  // 행동 시각은 단조 증가해야 재계산이 같다.
+  const last = localGame && localGame.lastAt ? localGame.lastAt : 0;
+  const at = Math.max(Date.now(), last + 1);
+  if (localGame) localGame.lastAt = at;
+  return at;
+}
+async function runLocal(name, args) {
+  if (!localGame) throw Object.assign(new Error('진행 중인 인생을 찾을 수 없습니다.'), { code: 'not-found' });
+  const data = await localGame.session[name](Object.assign({ at: lifeSessionActionAt() }, args || {}));
+  saveLocalGame();
+  return { data };
+}
+// 주식 연동 보고 - 매도하거나 판이 끝날 때 그 판의 기록을 보내면 서버가 다시 계산해
+// 산 종목의 판 안 변동(상한 ±20%)만 실제 주가에 반영한다. 실패해도 게임은 계속된다.
+function reportLocalStockMoves(stockIds) {
+  if (!localGame || !stockIds.length) return;
+  const reported = localGame.reportedStocks || (localGame.reportedStocks = []);
+  const fresh = stockIds.filter((id) => !reported.includes(id));
+  if (!fresh.length) return;
+  fresh.forEach((id) => reported.push(id));
+  saveLocalGame();
+  reportLifeGameStockMovesFn({ snapshot: localGame.session.snapshot(), stockIds: fresh })
+    .catch((e) => console.warn('주가 연동 보고 실패:', e && (e.code || e.message)));
+}
+function stocksMovedIn(session) {
+  const ids = new Set();
+  session.getEffects().forEach((e) => { if (e.type === 'stockBuy') ids.add(e.stockId); });
+  return Array.from(ids);
+}
+function afterLocalOutcome(data) {
+  if (data && data.completed && localGame) {
+    reportLocalStockMoves(stocksMovedIn(localGame.session));
+    // 로그인한 이용자는 끝난 판을 서버에 한 번 저장해 도감·통계에 반영한다(공유는 따로).
+    if (currentUser && !currentUser.isAnonymous) {
+      reportLifeGamePlaythroughFn({ snapshot: localGame.session.snapshot(), share: false })
+        .catch((e) => console.warn('기록 저장 실패:', e && (e.code || e.message)));
+    }
+  }
+  return data;
+}
+
+const startPlaythroughFn = async (data) => {
+  if (data && data.multiplayerEnabled) {
+    localGame = null;
+    return legacyStartPlaythroughFn(data);
+  }
+  const uid = currentUser && currentUser.uid;
+  if (!uid) throw Object.assign(new Error('로그인 정보를 확인하는 중이에요. 잠시 후 다시 시도해 주세요.'), { code: 'unauthenticated' });
+  const LifeSession = await loadLifeSessionModule();
+  const world = await loadLifeWorld();
+  const session = LifeSession.createSession({ seed: newSeed(), world });
+  localGame = { session, uid, lastAt: 0, reportedStocks: [] };
+  const res = await runLocal('start', { streamerName: data.streamerName, streamerId: data.streamerId || null, isAdmin: isAdminUser });
+  markLifeGamePlayer(uid);
+  return res;
+};
+// 차량 도난 알림 - 다른 플레이어가 훔쳐 간 기록을 판을 열 때 한 번만 받아 적용하고 지운다.
+async function applyVehicleTheftInbox() {
+  if (!localGame) return;
+  const inboxRef = ref(db, 'lifeGame/vehicleTheftInbox/' + localGame.uid);
+  try {
+    const snap = await get(inboxRef);
+    if (!snap.exists()) return;
+    const res = await runLocal('vehicleStolen', { notice: snap.val() });
+    await set(inboxRef, null);
+    if (res.data && res.data.stolen) {
+      renderAssets(res.data.assets);
+      showToast('🚗 누군가 ' + res.data.label + '을(를) 훔쳐 갔어요');
+    }
+  } catch (e) {
+    console.warn('도난 알림 확인 실패:', e && (e.code || e.message));
+  }
+}
+const resumePlaythroughFn = async () => {
+  if (localGame) return { data: localGame.session.resumeView(isAdminUser) };
+  return legacyResumePlaythroughFn();
+};
+const submitChoiceFn = async (data) => {
+  if (!localGame) return legacySubmitChoiceFn(data);
+  const args = { choiceId: data.choiceId, isAdmin: !!(data.wantAdminHints && isAdminUser) };
+  if (data.stockId) {
+    const quote = await fetchStockQuote(data.stockId);
+    Object.assign(args, { stockId: data.stockId, stockName: data.stockName, price: quote.price, frozen: quote.frozen });
+  }
+  const res = await runLocal('choose', args);
+  afterLocalOutcome(res.data);
+  return res;
+};
+const rollDiceFn = async (data) => {
+  if (!localGame) return legacyRollDiceFn(data);
+  const res = await runLocal('roll', { isAdmin: !!(data && data.wantAdminHints && isAdminUser) });
+  afterLocalOutcome(res.data);
+  return res;
+};
+const sellStockFn = async (data) => {
+  if (!localGame) return legacySellStockFn(data);
+  const res = await runLocal('sellStock', { stockId: data.stockId });
+  reportLocalStockMoves([data.stockId]);
+  return res;
+};
+const sellLifeGameInvestmentPropertyFn = (data) => (localGame ? runLocal('sellProperty', { propertyId: data.propertyId }) : legacySellPropertyFn(data));
+const sellLifeGameInterestInvestmentFn = (data) => (localGame ? runLocal('sellInterest', { investmentId: data.investmentId }) : legacySellInterestFn(data));
+const craftDiyItemFn = (data) => (localGame ? runLocal('craft', { productId: data.productId }) : legacyCraftDiyItemFn(data));
+const sellDiyItemFn = (data) => (localGame ? runLocal('sellDiy', { assetId: data.assetId }) : legacySellDiyItemFn(data));
+// 갤러리 공유 - 기록을 서버에 보내 다시 계산한 결과로만 등록된다.
+const shareToGalleryFn = async () => {
+  if (!localGame) return legacyShareToGalleryFn();
+  const res = await reportLifeGamePlaythroughFn({ snapshot: localGame.session.snapshot(), share: true });
+  const play = localGame.session.getPlay();
+  if (play && res.data && res.data.galleryId) play.galleryEntryId = res.data.galleryId;
+  saveLocalGame();
+  return res;
+};
 const linkGoogleAccountFn = httpsCallable(functions, 'linkGoogleAccount');
 const linkKakaoAccountFn = httpsCallable(functions, 'linkKakaoAccount');
 const adminDeleteGalleryEntryFn = httpsCallable(functions, 'adminDeleteGalleryEntry');
@@ -104,7 +330,6 @@ function setGameSeriesEmoteRoom(roomId) {
   window.dispatchEvent(new CustomEvent('game-series-emote-room-change', { detail: { roomId: value } }));
 }
 let resumeChecked = false;
-let presenceRecorded = false;
 let visitLogChecked = false;
 // 광고 노출 제한(2026-09-07, 사용자 지시 - "이 광고는 스트리머 로그인유저이거나
 // 호스트일때만 나오는 광고로 제한해줘") - 참가자 모드로 남의 게임에 잠깐
@@ -159,6 +384,8 @@ async function checkAdminStatus(uid) {
     if (latestGallerySnapVal !== null) renderGalleryList(latestGallerySnapVal);
     renderAdminAutoPlayVisibility();
     openAdminPanelBtn.classList.remove('hidden');
+    subscribeGalleryRealtime();
+    subscribeReviewsRealtime();
     if (latestGallerySnapVal !== null) renderAdminGalleryList(latestGallerySnapVal);
     if (Object.keys(latestReviewsVal).length) renderAdminReviewList(latestReviewsVal);
     renderAdminReviewReports(latestReviewReportsVal, latestReviewsVal);
@@ -204,7 +431,6 @@ onAuthStateChanged(auth, (user) => {
     document.getElementById('adminPanelModal')?.classList.add('hidden');
     lifeObservedAuthUid = user?.uid || '';
     resumeChecked = false;
-    presenceRecorded = false;
     visitLogChecked = false;
     lifeSwitchHandoffInProgress = false;
   }
@@ -232,21 +458,8 @@ onAuthStateChanged(auth, (user) => {
     resumeChecked = true;
     checkResume(user.uid);
   }
-  // "현재 접속자"(57장, 2026-08-29) - 하트비트/onDisconnect 없이 접속(새로고침
-  //  포함) 시점에 딱 1회만 기록. 접속을 끊은 유저는 패널이 표시할 때 lastSeenAt
-  //  기준 60분 이내인 것만 세기 때문에, 여기서 별도로 지우거나 갱신할 필요가 없다.
-  if (!presenceRecorded) {
-    presenceRecorded = true;
-    set(ref(db, 'lifeGame/presence/' + user.uid), { lastSeenAt: serverTimestamp() })
-      .catch((e) => console.error('접속 기록 실패:', e));
-    // admin-center 접속자 분석(10번, 2026-09-05 추가) - 위 lifeGame/presence는
-    // 인생게임 자체 용도라 건드리지 않고, admin-center가
-    //  기대하는 표준 경로(presence/{appId}/{uid}, 필드명 lastSeen)에도 병행 기록만
-    //  추가한다. 이쪽도 admin-center의 60분 유예 규칙과 맞춰 새로고침/재접속 시점
-    //  1회 기록으로 충분하다(별도 갱신 루프 불필요).
-    set(ref(sharedDb, 'presence/lifeGame/' + user.uid), { lastSeen: Date.now() })
-      .catch((e) => console.error('접속자 분석 기록 실패:', e));
-  }
+  // 접속 기록(lifeGame/presence·presence/lifeGame)은 2026-12-21에 없앴다. 동접수 대신
+  // 플레이한 유저 수를 보여 주며, 판을 시작할 때 lifeGame/players/{uid}에 한 번만 쓴다.
   // 본인 전용 인증 플래그와 계정 전환 승인 신호를 구독한다. 관리자 승인 직후
   // 이 페이지의 권한과 대기 UI를 다시 불러오기 없이 갱신한다.
   let hasInitialVerifiedValue = false;
@@ -1336,13 +1549,9 @@ const worldStateTab = document.getElementById('worldStateTab');
 const worldStateGrid = document.getElementById('worldStateGrid');
 const worldStatePresence = document.getElementById('worldStatePresence');
 
-const PRESENCE_STALE_MS = 60 * 60 * 1000;
-
-function renderWorldStatePresence(presence) {
-  const now = Date.now();
-  const entries = presence ? Object.values(presence) : [];
-  const activeCount = entries.filter((e) => e && typeof e.lastSeenAt === 'number' && (now - e.lastSeenAt) < PRESENCE_STALE_MS).length;
-  worldStatePresence.textContent = '👥 ' + activeCount + '명 접속 중';
+function renderWorldStatePlayers(count) {
+  if (typeof count !== 'number') return;
+  worldStatePresence.textContent = '👥 지금까지 ' + count.toLocaleString('ko-KR') + '명이 플레이했어요';
   worldStatePresence.classList.remove('hidden');
 }
 
@@ -1417,6 +1626,12 @@ function renderWorldStateGrid(worldState) {
 async function openWorldStatePanel() {
   worldStatePanel.classList.add('open');
   worldStateTab.setAttribute('aria-expanded', 'true');
+  const meta = await fetchLifeMeta();
+  if (meta && meta.world) {
+    renderWorldStateGrid(meta.world.worldState || null);
+    renderWorldStatePlayers(meta.players);
+    return;
+  }
   try {
     const snap = await get(ref(db, 'lifeGame/worldState'));
     renderWorldStateGrid(snap.exists() ? snap.val() : null);
@@ -1425,10 +1640,10 @@ async function openWorldStatePanel() {
     renderWorldStateGrid(null);
   }
   try {
-    const presenceSnap = await get(ref(db, 'lifeGame/presence'));
-    renderWorldStatePresence(presenceSnap.exists() ? presenceSnap.val() : null);
+    const playersSnap = await get(ref(db, 'lifeGame/stats/totals/players'));
+    renderWorldStatePlayers(playersSnap.val());
   } catch (e) {
-    console.error('접속자 수 조회 실패:', e);
+    console.error('플레이한 유저 수 조회 실패:', e);
   }
 }
 
@@ -1485,11 +1700,23 @@ function maybeShowSigOpening() {
   setTimeout(() => window.ojmMaybeShowBootSplash(() => {}), 80);
 }
 
+// 이어하기 확인 - 먼저 이 기기의 저장(localStorage)을 보고, 없을 때만 예전 서버 판을
+// 한 번 읽는다(2026-12-21 전환 전 판 이어받기). 멀티플레이로 시작한 서버 판은 서버로 이어한다.
+let pendingResume = null; // { kind: 'local', snap } | { kind: 'import', play } | { kind: 'server' }
 async function checkResume(uid) {
+  const local = readLocalSnapshot(uid);
+  if (local && local.summary && !local.summary.completed) {
+    pendingResume = { kind: 'local', snap: local };
+    resumeInfo.textContent = (local.summary.streamerName || '이름 없음') + '님의 인생이 이 기기에 저장되어 있어요 (' + (local.summary.stageIndex + 1) + '번째 구간까지 진행).';
+    fadeIn([resumeSection]);
+    maybeShowSigOpening();
+    return;
+  }
   try {
     const snap = await get(ref(db, 'lifeGame/playthroughs/' + uid));
     const play = snap.val();
     if (play && !play.completed) {
+      pendingResume = play.multiplayerEnabled ? { kind: 'server' } : { kind: 'import', play };
       resumeInfo.textContent = (play.streamerName || '이름 없음') + '님의 인생이 저장되어 있어요 (' + (play.stageIndex + 1) + '번째 구간까지 진행).';
       fadeIn([resumeSection]);
       maybeShowSigOpening();
@@ -1505,6 +1732,23 @@ async function checkResume(uid) {
 resumeBtn.addEventListener('click', async () => {
   resumeBtn.disabled = true;
   try {
+    if (pendingResume && pendingResume.kind !== 'server' && currentUser) {
+      const LifeSession = await loadLifeSessionModule();
+      if (pendingResume.kind === 'local') {
+        const session = await LifeSession.replaySession(pendingResume.snap);
+        localGame = { session, uid: currentUser.uid, lastAt: 0, reportedStocks: pendingResume.snap.reportedStocks || [] };
+        const summary = pendingResume.snap.summary || {};
+        if (summary.galleryEntryId && session.getPlay()) session.getPlay().galleryEntryId = summary.galleryEntryId;
+        const acts = session.getActions();
+        localGame.lastAt = acts.length ? acts[acts.length - 1].at : 0;
+      } else {
+        const session = LifeSession.createSession({ seed: newSeed(), world: await loadLifeWorld() });
+        localGame = { session, uid: currentUser.uid, lastAt: 0, reportedStocks: [] };
+        await runLocal('importPlay', { play: pendingResume.play, isAdmin: isAdminUser });
+      }
+    } else {
+      localGame = null;
+    }
     const res = await resumePlaythroughFn();
     await fadeOut([resumeSection]);
     if (res.data.completed) {
@@ -1538,6 +1782,7 @@ resumeBtn.addEventListener('click', async () => {
 });
 
 document.getElementById('restartFreshBtn').addEventListener('click', async () => {
+  pendingResume = null;
   await fadeOut([resumeSection]);
   fadeIn([searchSection, reviewSection]);
 });
@@ -2369,7 +2614,7 @@ function renderAssetsInto(container, assets, currentAge) {
 async function reportStolenVehicle() {
   if (!confirm('도난당한 차량을 경찰에 신고할까요? (연 1회만 신고 가능)')) return;
   try {
-    const res = await reportStolenVehicleFn();
+    const res = localGame ? await runLocal('reportVehicle', {}) : await reportStolenVehicleFn();
     if (res.data.recovered) {
       showToast('🚓 차량을 되찾았어요!');
     } else {
@@ -3349,8 +3594,9 @@ async function loadGalleryChoiceLog(entryId, container, chartCanvas, chartSummar
   }
   container.innerHTML = '<p class="empty-msg">불러오는 중...</p>';
   try {
-    const snap = await get(ref(db, 'lifeGame/galleryChoiceLogs/' + entryId));
-    const history = snap.val() || [];
+    const file = await fetchLifeGalleryFile(entryId);
+    const history = file ? (file.choiceLog || []) : ((await get(ref(db, 'lifeGame/galleryChoiceLogs/' + entryId))).val() || []);
+    if (file) galleryDetailsCache.set(entryId, file.details || {});
     choiceLogCache.set(entryId, history);
     renderChoiceHistoryInto(container, history);
     renderScoreChart(chartCanvas, chartSummaryEl, history);
@@ -3382,8 +3628,9 @@ async function loadGalleryDetails(entryId, els) {
     return;
   }
   try {
-    const snap = await get(ref(db, 'lifeGame/galleryDetails/' + entryId));
-    const details = snap.val() || {};
+    const file = await fetchLifeGalleryFile(entryId);
+    if (file) choiceLogCache.set(entryId, file.choiceLog || []);
+    const details = file ? (file.details || {}) : ((await get(ref(db, 'lifeGame/galleryDetails/' + entryId))).val() || {});
     galleryDetailsCache.set(entryId, details);
     renderGalleryDetails(details, els);
   } catch (err) {
@@ -3573,14 +3820,33 @@ function renderGalleryList(val) {
   });
 }
 
-onValue(ref(db, 'lifeGame/galleryPublic'), (snap) => {
-  const val = snap.val() || {};
+function applyGalleryVal(val) {
   latestGallerySnapVal = val;
+  loadLeaderboard();
   renderGalleryList(val);
   if (isAdminUser) renderAdminGalleryList(val);
-}, (err) => {
-  console.error('갤러리 읽기 실패:', err);
-  galleryList.innerHTML = '<p class="empty-msg">갤러리를 불러올 수 없습니다.</p>';
+}
+// 일반 방문자는 공개 파일(최근 30건)만 읽는다. 관리자·파일 없음일 때만 실시간 구독.
+let galleryRealtimeOn = false;
+function subscribeGalleryRealtime() {
+  if (galleryRealtimeOn) return;
+  galleryRealtimeOn = true;
+  onValue(ref(db, 'lifeGame/galleryPublic'), (snap) => {
+    lifeMetaLeaderboard = null;
+    applyGalleryVal(snap.val() || {});
+  }, (err) => {
+    console.error('갤러리 읽기 실패:', err);
+    galleryList.innerHTML = '<p class="empty-msg">갤러리를 불러올 수 없습니다.</p>';
+  });
+}
+fetchLifeMeta().then((meta) => {
+  if (galleryRealtimeOn) return;
+  if (meta && meta.gallery) {
+    lifeMetaLeaderboard = meta.leaderboard || null;
+    applyGalleryVal(meta.gallery);
+  } else {
+    subscribeGalleryRealtime();
+  }
 });
 
 // ------------------------------------------------------------
@@ -3603,10 +3869,21 @@ function renderLeaderboardRow(icon, label, name, valueText) {
     '<span class="lb-value">' + escapeHtml(valueText) + '</span>';
   return row;
 }
-async function loadLeaderboard() {
+// 갤러리 구독이 이미 받은 값으로 계산한다(같은 노드를 한 번 더 읽지 않음, 2026-12-21).
+function loadLeaderboard() {
   try {
-    const snap = await get(ref(db, 'lifeGame/galleryPublic'));
-    const val = snap.val() || {};
+    if (lifeMetaLeaderboard) {
+      const b = lifeMetaLeaderboard;
+      leaderboardEl.innerHTML = '';
+      if (b.richest && b.richest.cashHoldings > 0) {
+        leaderboardEl.appendChild(renderLeaderboardRow('💰', '최고 부자', b.richest.streamerName || '이름 없음', formatCashHoldings(b.richest.cashHoldings)));
+      }
+      if (b.youngestDeath) {
+        leaderboardEl.appendChild(renderLeaderboardRow('💀', '최연소 사망', b.youngestDeath.streamerName || '이름 없음', b.youngestDeath.endedAtAge + '세 · ' + ((b.youngestDeath.ending && b.youngestDeath.ending.title) || '')));
+      }
+      return;
+    }
+    const val = latestGallerySnapVal || {};
     const entries = Object.values(val);
     if (!entries.length) return;
 
@@ -3626,7 +3903,6 @@ async function loadLeaderboard() {
     console.error('리더보드 읽기 실패:', err);
   }
 }
-loadLeaderboard();
 
 // ------------------------------------------------------------
 //  devbar 자동 스크롤 (넘칠 때만) - 다른 페이지들과 동일 로직
@@ -4067,6 +4343,12 @@ function renderHostMultiplayerPanel() {
 
 multiplayerToggleGame.addEventListener('change', async () => {
   const enabled = multiplayerToggleGame.checked;
+  // 멀티플레이는 서버 판정이 필요해 판 시작 때만 켤 수 있다(2026-12-21 전환).
+  if (localGame) {
+    multiplayerToggleGame.checked = false;
+    showToast('👥 멀티플레이는 새 판을 시작할 때 켤 수 있어요');
+    return;
+  }
   multiplayerToggleGame.disabled = true;
   try {
     await setMultiplayerEnabledFn({ enabled });
@@ -4093,6 +4375,8 @@ async function enterHostMode() {
   // 있는 최신 값으로 한 번 더 명시적으로 그려서 확실히 최신 상태로 맞춘다.
   renderHostMultiplayerPanel();
   if (!currentUser) return;
+  // 브라우저 판정 판은 서버에 진행 기록이 없으므로 멀티플레이 세션을 다시 확인하지 않는다.
+  if (localGame) { applyVehicleTheftInbox(); return; }
 
   //  연결 끊김 후 재접속 시 세션 재생성(2026-08-24, 사용자 지시 - "호스트가
   //  다시 게임을 이어하면 그때 다시 참가 가능하게 해줘") - onDisconnect로
@@ -4288,6 +4572,7 @@ submitReviewBtnEl.addEventListener('click', async () => {
   submitReviewBtnEl.disabled = true;
   try {
     const result = await submitLifeGameReviewFn(payload);
+    subscribeReviewsRealtime();
     showToast('후기가 등록됐어요. 감사합니다!');
     reviewFormHintEl.textContent = '';
     if (isAdminUser) {
@@ -4338,6 +4623,13 @@ submitReviewBtnEl.addEventListener('click', async () => {
   }
 });
 
+// 공개 파일의 후기에는 서버가 대조한 인증 결과(verified)가 들어 있다 - 후기마다 RTDB 조회 없음.
+function verifiedReviewBadgeHtml(e) {
+  const v = e.verified;
+  const station = 'https://www.sooplive.com/station/' + encodeURIComponent((v && v.soopId) || e.soopId || '');
+  if (v) return '<a class="review-profile-badge verified" href="' + station + '" target="_blank" rel="noopener noreferrer">✅ ' + escapeHtml(v.nickname || e.nickname) + '</a>';
+  return '<a class="review-profile-badge pending" href="' + station + '" target="_blank" rel="noopener noreferrer">⏳ ' + escapeHtml(e.nickname) + ' (인증 대기중)</a>';
+}
 async function reviewProfileBadgeHtml(uid, nickname, soopId) {
   try {
     //  공개 후기에는 작성자 UID가 들어가지 않으므로, 신청 당시의 SOOP ID/닉네임과
@@ -4374,7 +4666,7 @@ async function renderReviewList(val) {
     entries.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const cards = await Promise.all(entries.slice(0, 30).map(async (e) => {
       const stars = '★'.repeat(e.rating || 0) + '☆'.repeat(5 - (e.rating || 0));
-      const badge = e.soopId ? await reviewProfileBadgeHtml(e.publicId, e.nickname, e.soopId) : '';
+      const badge = !e.soopId ? '' : (e.verified !== undefined ? verifiedReviewBadgeHtml(e) : await reviewProfileBadgeHtml(e.publicId, e.nickname, e.soopId));
       const isMine = e.publicId === myReviewPublicId;
       let actions = isMine
         ? '<button type="button" class="review-delete-own-btn" data-public-id="' + e.publicId + '">삭제</button>'
@@ -4396,6 +4688,7 @@ async function renderReviewList(val) {
         btn.disabled = true;
         try {
           await deleteLifeGameReviewFn({ reviewPublicId: btn.dataset.publicId });
+          subscribeReviewsRealtime();
           myReviewPublicId = null;
           showToast('후기를 삭제했어요.');
           reviewTextInputEl.value = '';
@@ -4439,16 +4732,27 @@ async function renderReviewList(val) {
   }
 }
 
-onValue(ref(db, 'lifeGame/reviewsPublic'), (snap) => {
-  const val = snap.val() || {};
-  renderReviewList(val);
-  if (isAdminUser) {
-    renderAdminReviewList(val);
-    renderAdminReviewReports(latestReviewReportsVal, val);
-  }
-}, (err) => {
-  console.error('후기 목록 읽기 실패:', err);
-  reviewSummaryEl.textContent = '후기를 불러올 수 없습니다.';
+// 후기도 일반 방문자는 공개 파일만 읽는다(인증 배지 포함). 관리자·직접 쓴 뒤·파일 없음일 때만 실시간.
+let reviewsRealtimeOn = false;
+function subscribeReviewsRealtime() {
+  if (reviewsRealtimeOn) return;
+  reviewsRealtimeOn = true;
+  onValue(ref(db, 'lifeGame/reviewsPublic'), (snap) => {
+    const val = snap.val() || {};
+    renderReviewList(val);
+    if (isAdminUser) {
+      renderAdminReviewList(val);
+      renderAdminReviewReports(latestReviewReportsVal, val);
+    }
+  }, (err) => {
+    console.error('후기 목록 읽기 실패:', err);
+    reviewSummaryEl.textContent = '후기를 불러올 수 없습니다.';
+  });
+}
+fetchLifeMeta().then((meta) => {
+  if (reviewsRealtimeOn) return;
+  if (meta && meta.reviews) renderReviewList(meta.reviews);
+  else subscribeReviewsRealtime();
 });
 
 function openJoinMultiplayerModal(hostUid, hostName) {
