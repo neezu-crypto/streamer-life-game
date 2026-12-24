@@ -575,6 +575,13 @@
     border-radius: 50%; object-fit: cover; background: var(--panel);
   }
   .sponsor-profile-preview-status { color: var(--text-dim); font-size: 13px; }
+  .sponsor-cash-box {
+    display: grid; gap: 6px; margin: 0 0 14px; padding: 10px 12px;
+    border: 1px solid var(--line); border-radius: 8px; font-size: 13px; color: var(--text-faint);
+  }
+  .sponsor-cash-box > div { display: flex; justify-content: space-between; gap: 12px; }
+  .sponsor-cash-box b { color: var(--gold); font-size: 15px; }
+  .sponsor-cash-box p { margin: 4px 0 0; line-height: 1.6; color: var(--text-dim); }
   /* 검색화면 자리는 나의 도감과 게임 카드 사이의 독립 영역이라(2026-09-09,
      사용자 지시) .panel 내부 여백(16px 0 4px)이 아니라 .panel 형제 간
      간격(20px)에 맞춘다. */

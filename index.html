@@ -23,7 +23,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20260921-stock-bubble3">
+<link rel="stylesheet" href="style.css?v=20261224-cash">
 <!-- AdSense 사이트 소유권 확인용 코드(2026-08-22) - neezu-crypto.github.io 도메인 검토 요청 시 발급받은
      스니펫을 그대로 붙임. 실제 광고 단위(<ins class="adsbygoogle">)는 15장 2단계에서 별도로 추가 예정 -
      이 스크립트 자체는 검증 + 그 이후 광고 로딩에 공통으로 쓰이는 기본 로더라 지금 먼저 넣어둔다. -->
@@ -438,26 +438,30 @@
 <div id="sponsorModal" class="modal-overlay hidden">
   <div class="modal-box">
     <h2>📢 스트리머 홍보하기</h2>
-    <p class="pitch" style="margin:0 0 14px;">홍보할 스트리머와 실제 후원 계정, 노출 기간을 입력해 신청하세요. 별풍선 10~70개는 SOOP에서 별도로 후원해야 합니다. 후원 완료를 알려주면 운영자가 내역을 수동 확인해 승인 또는 거절하며, 승인된 경우에만 검색화면·엔딩화면·참가화면·모바일 배너에 노출돼요.</p>
-    <input type="text" id="sponsorNicknameInput" maxlength="20" placeholder="스트리머 닉네임 입력" style="margin-bottom:10px;">
-    <input type="text" id="sponsorSoopIdInput" maxlength="20" placeholder="SOOP 아이디 입력 (영문 소문자/숫자)" autocomplete="off" style="margin-bottom:10px;">
-    <input type="text" id="sponsorDonorSoopIdInput" maxlength="20" placeholder="후원하는 계정의 SOOP 아이디" autocomplete="off" style="margin-bottom:10px;">
-    <div id="sponsorProfilePreview" class="sponsor-profile-preview hidden" aria-live="polite">
-      <img id="sponsorProfilePreviewImage" class="sponsor-profile-preview-image hidden" alt="">
-      <span id="sponsorProfilePreviewStatus" class="sponsor-profile-preview-status"></span>
+    <div id="sponsorFormStep">
+      <p class="pitch" style="margin:0 0 14px;">홍보할 스트리머와 노출 기간을 고르면 통합 캐시로 바로 신청돼요. 관리자가 승인한 때부터 검색화면·엔딩화면·참가화면·모바일 배너에 노출되고, 승인되지 않으면 캐시를 전액 돌려드려요.</p>
+      <input type="text" id="sponsorNicknameInput" maxlength="20" placeholder="스트리머 닉네임 입력" aria-label="스트리머 닉네임" style="margin-bottom:10px;">
+      <input type="text" id="sponsorSoopIdInput" maxlength="20" placeholder="SOOP 아이디 입력 (영문 소문자/숫자)" aria-label="SOOP 아이디" autocomplete="off" autocapitalize="none" style="margin-bottom:10px;">
+      <div id="sponsorProfilePreview" class="sponsor-profile-preview hidden" aria-live="polite">
+        <img id="sponsorProfilePreviewImage" class="sponsor-profile-preview-image hidden" alt="">
+        <span id="sponsorProfilePreviewStatus" class="sponsor-profile-preview-status"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;background:rgba(255,255,255,0.03);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:10px;">
+        <label for="sponsorDaysInput" style="font-size:13px;color:var(--text-faint);white-space:nowrap;">노출 기간:</label>
+        <input type="number" id="sponsorDaysInput" value="1" min="1" max="7" inputmode="numeric" style="width:60px;background:transparent;border:none;color:var(--gold);font-size:15px;font-weight:bold;outline:none;">
+        <span style="font-size:13px;color:var(--text-faint);">일 (최대 7일)</span>
+      </div>
+      <div class="sponsor-cash-box" aria-live="polite">
+        <div><span>필요한 캐시</span><b id="sponsorCostPreview">10캐시</b></div>
+        <div><span>내 통합 캐시</span><b id="sponsorCashBalance">확인 중</b></div>
+        <p id="sponsorCashNotice" class="hidden"></p>
+      </div>
+      <button class="primary" id="submitSponsorBtn" type="button" style="width:100%;" disabled>캐시로 신청하기</button>
+      <button class="text-link" id="openCashChargeBtn" type="button">통합상점에서 캐시 충전하기 ↗</button>
     </div>
-    <div style="display:flex;align-items:center;gap:10px;background:rgba(255,255,255,0.03);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:10px;">
-      <label for="sponsorDaysInput" style="font-size:13px;color:var(--text-faint);white-space:nowrap;">노출 기간:</label>
-      <input type="number" id="sponsorDaysInput" value="1" min="1" max="7" style="width:60px;background:transparent;border:none;color:var(--gold);font-size:15px;font-weight:bold;outline:none;">
-      <span style="font-size:13px;color:var(--text-faint);">일 (최대 7일)</span>
-    </div>
-    <p style="text-align:right;font-size:13px;color:var(--text-faint);margin:0 0 14px;">필요 별풍선: <b id="sponsorCostPreview" style="color:var(--gold);">10개</b></p>
-    <button class="primary" id="submitSponsorBtn" type="button" style="width:100%;">신청하기</button>
     <div id="sponsorDonationStep" class="hidden" style="margin-top:12px;">
-      <p id="sponsorDonationStepMessage" style="font-size:13px;line-height:1.6;"></p>
-      <p style="font-size:12px;">점검 코드: <b id="sponsorDiagnosticCode" style="color:var(--gold);"></b></p>
-      <button class="primary" id="openSponsorDonationBtn" type="button" style="width:100%;">SOOP 후원창 열기</button>
-      <button class="primary" id="confirmSponsorDonationBtn" type="button" style="width:100%;margin-top:8px;">후원 완료했어요</button>
+      <p id="sponsorDonationStepMessage" role="status" style="font-size:14px;line-height:1.7;white-space:pre-line;"></p>
+      <button class="primary hidden" id="confirmSponsorDonationBtn" type="button" style="width:100%;margin-top:8px;"></button>
       <button class="primary hidden" id="restartSponsorRequestBtn" type="button" style="width:100%;margin-top:8px;">새 홍보 신청하기</button>
     </div>
     <button class="text-link" id="closeSponsorBtn" type="button">닫기</button>
@@ -633,7 +637,7 @@
 <canvas id="confettiCanvas" class="confetti-canvas hidden"></canvas>
 <div id="crisisFlash" class="crisis-flash hidden"></div>
 
-<script type="module" src="app.js?v=20261128-kit4"></script>
+<script type="module" src="app.js?v=20261224-cash"></script>
   <script type="module" src="https://neezu-crypto.github.io/streamer-game-series-shop/game-series-emotes.js?game=streamerLifeGame&amp;v=20261028-emote-modal-bottom-right"></script>
 </body>
 </html>

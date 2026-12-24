@@ -448,6 +448,7 @@ onAuthStateChanged(auth, (user) => {
     renderMultiplayerSessionList();
   }).catch((e) => console.error('공개 사용자 ID 발급 실패:', e));
   checkAdminStatus(user.uid);
+  openSponsorAfterSignIn();
   get(ref(sharedDb, 'users/' + user.uid + '/publicIds/lifeGameReview')).then((snap) => {
     myReviewPublicId = snap.val() || null;
   }).catch(() => {});
@@ -4017,26 +4018,34 @@ SPONSOR_SLOTS.forEach((slot) => {
   if (ctaEl) ctaEl.addEventListener('click', () => window.openSponsorModal());
 });
 
-const SPONSOR_BALLOON_PRICE_PER_DAY = 10;
-const SPONSOR_DONATION_URL = 'https://st.sooplive.com/app/gift_starballoon.php?szBjId=skftodwocks2&szWork=BJ_STATION&sys_type=web&location=station';
+// 스트리머 홍보는 통합상점 캐시로 결제한다(2026-12-24). 신청 즉시 차감되고 관리자가
+// 승인하면 노출, 거절하면 전액 환불된다. 금액 판정은 서버(sponsor-cash.js)가 한다.
+const SPONSOR_CASH_PER_DAY = 10;
+const SPONSOR_MAX_DAYS = 7;
+const CASH_CHARGE_URL = 'https://neezu-crypto.github.io/streamer-game-series-shop/customer-center.html';
 const SPONSOR_PENDING_VERIFICATION_KEY = 'lifeGameSponsorPendingVerification';
+const SPONSOR_DRAFT_KEY = 'lifeGameSponsorDraft';
 const sponsorModal = document.getElementById('sponsorModal');
 const sponsorNicknameInput = document.getElementById('sponsorNicknameInput');
 const sponsorSoopIdInput = document.getElementById('sponsorSoopIdInput');
-const sponsorDonorSoopIdInput = document.getElementById('sponsorDonorSoopIdInput');
 const sponsorProfilePreview = document.getElementById('sponsorProfilePreview');
 const sponsorProfilePreviewImage = document.getElementById('sponsorProfilePreviewImage');
 const sponsorProfilePreviewStatus = document.getElementById('sponsorProfilePreviewStatus');
 const sponsorDaysInput = document.getElementById('sponsorDaysInput');
 const sponsorCostPreview = document.getElementById('sponsorCostPreview');
 const submitSponsorBtn = document.getElementById('submitSponsorBtn');
+const sponsorFormStep = document.getElementById('sponsorFormStep');
+const sponsorCashBalance = document.getElementById('sponsorCashBalance');
+const sponsorCashNotice = document.getElementById('sponsorCashNotice');
 const sponsorDonationStep = document.getElementById('sponsorDonationStep');
 const sponsorDonationStepMessage = document.getElementById('sponsorDonationStepMessage');
-const sponsorDiagnosticCode = document.getElementById('sponsorDiagnosticCode');
-const openSponsorDonationBtn = document.getElementById('openSponsorDonationBtn');
 const confirmSponsorDonationBtn = document.getElementById('confirmSponsorDonationBtn');
 const restartSponsorRequestBtn = document.getElementById('restartSponsorRequestBtn');
-let pendingSponsorVerificationRequestId = '';
+let sponsorBalance = null; // null = 확인 중
+let sponsorAccountLinked = null;
+let sponsorBalanceUnsubscribe = null;
+let sponsorWalletUid = '';
+let sponsorSubmitting = false;
 let sponsorStatusPollTimer = null;
 let sponsorProfilePreviewTimer = null;
 let sponsorProfilePreviewRequestId = 0;
@@ -4083,120 +4092,225 @@ function updateSponsorProfilePreview() {
 
 sponsorSoopIdInput.addEventListener('input', updateSponsorProfilePreview);
 
+function readSponsorDays() {
+  const days = Number(sponsorDaysInput.value);
+  return Number.isInteger(days) && days >= 1 && days <= SPONSOR_MAX_DAYS ? days : 0;
+}
+
 function updateSponsorCostPreview() {
-  const days = parseInt(sponsorDaysInput.value, 10);
-  const cost = Number.isInteger(days) && days > 0 ? days * SPONSOR_BALLOON_PRICE_PER_DAY : 0;
-  sponsorCostPreview.textContent = cost.toLocaleString() + '개';
+  const days = readSponsorDays();
+  const cost = days * SPONSOR_CASH_PER_DAY;
+  sponsorCostPreview.textContent = days ? cost.toLocaleString() + '캐시' : '기간을 확인해 주세요';
+  const known = sponsorAccountLinked !== null && (sponsorAccountLinked === false || sponsorBalance !== null);
+  const short = sponsorAccountLinked && sponsorBalance !== null && days > 0 && sponsorBalance < cost;
+  sponsorCashBalance.textContent = sponsorAccountLinked === false ? '로그인 필요'
+    : sponsorBalance === null ? '확인 중' : sponsorBalance.toLocaleString() + '캐시';
+  sponsorCashNotice.textContent = sponsorAccountLinked === false ? '통합 캐시는 로그인한 계정에 충전하고 쓸 수 있어요.'
+    : short ? (cost - sponsorBalance).toLocaleString() + '캐시가 부족해요. 충전이 승인되면 이 화면의 잔액이 바로 바뀌어요.' : '';
+  sponsorCashNotice.classList.toggle('hidden', !sponsorCashNotice.textContent);
+  submitSponsorBtn.textContent = sponsorSubmitting ? '신청하는 중…' : sponsorAccountLinked === false ? '로그인하고 신청하기'
+    : days ? cost.toLocaleString() + '캐시로 신청하기' : '캐시로 신청하기';
+  submitSponsorBtn.disabled = sponsorSubmitting || !known || (sponsorAccountLinked && (!days || short));
 }
 sponsorDaysInput.addEventListener('input', updateSponsorCostPreview);
 
-window.openSponsorModal = function () {
-  let savedPending = null;
-  try { savedPending = JSON.parse(localStorage.getItem(SPONSOR_PENDING_VERIFICATION_KEY) || 'null'); }
-  catch (_) { localStorage.removeItem(SPONSOR_PENDING_VERIFICATION_KEY); }
-  if (savedPending && /^[A-Za-z0-9_-]{1,200}$/.test(String(savedPending.requestId || ''))) {
-    pendingSponsorVerificationRequestId = String(savedPending.requestId);
-    sponsorDiagnosticCode.textContent = String(savedPending.diagnosticCode || '');
-    sponsorDonationStepMessage.textContent = '신청이 접수되어 운영자 확인을 기다리고 있어요. 후원 계정: ' + String(savedPending.donorSoopId || '') + ' · 실제 후원 후 완료 버튼을 눌러 알려주세요. 후원 알림 자동 감시·승인은 하지 않아요.';
-    sponsorDonationStep.classList.remove('hidden');
-    submitSponsorBtn.classList.add('hidden');
-    const alreadyCompleted = Number(savedPending.donationCompletedAt) > 0;
-    confirmSponsorDonationBtn.disabled = alreadyCompleted;
-    confirmSponsorDonationBtn.textContent = alreadyCompleted ? '후원 확인 대기 중' : '후원 완료했어요';
-    confirmSponsorDonationBtn.classList.remove('hidden');
-    restartSponsorRequestBtn.classList.add('hidden');
-    openSponsorDonationBtn.classList.toggle('hidden', alreadyCompleted);
-    sponsorDonationStepMessage.textContent = alreadyCompleted
-      ? '후원 완료 신고를 접수했어요. 운영자가 실제 SOOP 후원 내역을 수동 확인한 뒤 승인 또는 거절합니다.'
-      : '신청이 접수되어 운영자 확인을 기다리고 있어요. 후원 계정: ' + String(savedPending.donorSoopId || '') + ' · 실제 후원 후 완료 버튼을 눌러 알려주세요. 후원 알림 자동 감시·승인은 하지 않아요.';
-  } else {
-    sponsorDonationStep.classList.add('hidden');
-    submitSponsorBtn.classList.remove('hidden');
-    submitSponsorBtn.disabled = false;
-    pendingSponsorVerificationRequestId = '';
-  }
+function readSponsorSaved() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(SPONSOR_PENDING_VERIFICATION_KEY) || 'null'); } catch (_) { /* 깨진 기록은 무시 */ }
+  if (!saved || !/^[A-Za-z0-9_-]{1,200}$/.test(String(saved.requestId || ''))) return null;
+  // 다른 계정에서 접수한 신청은 이 계정 화면에 보여 주지 않는다.
+  if (saved.uid && (!currentUser || saved.uid !== currentUser.uid)) return null;
+  return saved;
+}
+function writeSponsorSaved(saved) {
+  try {
+    if (saved) localStorage.setItem(SPONSOR_PENDING_VERIFICATION_KEY, JSON.stringify(saved));
+    else localStorage.removeItem(SPONSOR_PENDING_VERIFICATION_KEY);
+  } catch (_) { /* 저장소를 못 쓰면 이번 화면에서만 상태를 보여 준다 */ }
+}
+
+function showSponsorForm() {
+  sponsorDonationStep.classList.add('hidden');
+  sponsorFormStep.classList.remove('hidden');
   updateSponsorCostPreview();
   updateSponsorProfilePreview();
+}
+
+function showSponsorStatus(message, { action = '', disabled = false, restart = false } = {}) {
+  sponsorDonationStepMessage.textContent = message;
+  confirmSponsorDonationBtn.textContent = action;
+  confirmSponsorDonationBtn.disabled = disabled;
+  confirmSponsorDonationBtn.classList.toggle('hidden', !action);
+  restartSponsorRequestBtn.classList.toggle('hidden', !restart);
+  sponsorFormStep.classList.add('hidden');
+  sponsorDonationStep.classList.remove('hidden');
+}
+
+function renderSponsorSaved(saved) {
+  if (!saved) { showSponsorForm(); return; }
+  if (saved.cash && !saved.submitted) {
+    showSponsorStatus('지난 신청이 끝까지 접수됐는지 확인하지 못했어요. 아래 버튼을 누르면 같은 신청으로 이어서 처리해요. 이미 차감됐다면 다시 차감되지 않아요.\n' +
+      saved.nickname + ' (@' + saved.soopId + ') · ' + saved.days + '일 · ' + Number(saved.cashAmount).toLocaleString() + '캐시', { action: '이어서 신청하기' });
+  } else if (saved.cash) {
+    showSponsorStatus('✅ ' + Number(saved.cashAmount).toLocaleString() + '캐시로 신청이 접수됐어요. 관리자가 승인한 때부터 ' + saved.days +
+      '일 동안 노출되고, 승인되지 않으면 캐시를 전액 돌려드려요.');
+  } else if (Number(saved.donationCompletedAt) > 0) {
+    showSponsorStatus('예전 별풍선 방식으로 접수한 신청이에요. 후원 완료를 알려 주셔서 운영자가 내역을 확인하고 있어요.', { restart: true });
+  } else {
+    showSponsorStatus('예전 별풍선 방식으로 접수했고 아직 후원 전인 신청이에요. 이제 홍보는 통합 캐시로 신청해요. 이미 별풍선을 보내셨다면 아래 버튼으로 알려 주세요.',
+      { action: '이미 별풍선을 보냈어요', restart: true });
+  }
+}
+
+async function watchSponsorWallet() {
+  const user = currentUser;
+  if (!user || (sponsorWalletUid === user.uid && sponsorAccountLinked)) return;
+  stopSponsorWallet();
+  sponsorWalletUid = user.uid;
+  updateSponsorCostPreview();
+  let linked = user.providerData.length > 0;
+  if (!linked) {
+    try {
+      const info = (await get(ref(sharedDb, 'users/' + user.uid))).val() || {};
+      linked = info.googleLinked === true || info.kakaoLinked === true || info.streamerVerified === true;
+    } catch (error) { console.warn('계정 상태 확인 실패:', error); }
+  }
+  if (sponsorWalletUid !== user.uid || sponsorModal.classList.contains('hidden')) return;
+  sponsorAccountLinked = linked;
+  if (linked) {
+    sponsorBalanceUnsubscribe = onValue(ref(sharedDb, 'gameSeriesWallet/accounts/' + user.uid + '/balanceCash'), (snap) => {
+      sponsorBalance = Math.max(0, Math.floor(Number(snap.val()) || 0));
+      updateSponsorCostPreview();
+    }, (error) => console.warn('통합 캐시 잔액 확인 실패:', error));
+  }
+  updateSponsorCostPreview();
+}
+function stopSponsorWallet() {
+  if (sponsorBalanceUnsubscribe) sponsorBalanceUnsubscribe();
+  sponsorBalanceUnsubscribe = null;
+  sponsorBalance = null;
+  sponsorAccountLinked = null;
+  sponsorWalletUid = '';
+}
+
+window.openSponsorModal = function () {
   sponsorModal.classList.remove('hidden');
+  renderSponsorSaved(readSponsorSaved());
+  watchSponsorWallet();
   refreshPendingSponsorStatus();
   clearInterval(sponsorStatusPollTimer);
-  sponsorStatusPollTimer = setInterval(refreshPendingSponsorStatus, 10000);
+  sponsorStatusPollTimer = setInterval(refreshPendingSponsorStatus, 20000);
 };
 window.closeSponsorModal = function () {
   sponsorModal.classList.add('hidden');
   clearInterval(sponsorStatusPollTimer);
   sponsorStatusPollTimer = null;
+  stopSponsorWallet();
 };
 document.getElementById('closeSponsorBtn').addEventListener('click', window.closeSponsorModal);
-
-submitSponsorBtn.addEventListener('click', async () => {
-  const nickname = sponsorNicknameInput.value.trim();
-  const soopId = sponsorSoopIdInput.value.trim().toLowerCase();
-  const donorSoopId = sponsorDonorSoopIdInput.value.trim().toLowerCase();
-  const days = parseInt(sponsorDaysInput.value, 10);
-  if (!nickname) { alert('닉네임을 입력해주세요.'); return; }
-  if (!/^[a-z0-9]{2,20}$/.test(soopId)) { alert('SOOP 아이디는 영문 소문자/숫자 2~20자로 입력해주세요.'); return; }
-  if (!/^[a-z0-9]{2,20}$/.test(donorSoopId)) { alert('후원하는 계정의 SOOP 아이디를 입력해주세요.'); return; }
-  if (!Number.isInteger(days) || days < 1 || days > 7) { alert('노출 기간은 1~7일 사이로 입력해주세요.'); return; }
-
-  submitSponsorBtn.disabled = true;
-  try {
-    const result = await submitLifeGameSponsorRequestFn({ nickname, soopId, donorSoopId, days });
-    pendingSponsorVerificationRequestId = String(result.data.requestId || result.data.id || '');
-    localStorage.setItem(SPONSOR_PENDING_VERIFICATION_KEY, JSON.stringify({
-      requestId: pendingSponsorVerificationRequestId,
-      diagnosticCode: String(result.data.diagnosticCode || ''),
-      donorSoopId,
-      balloons: Number(result.data.starBalloons) || days * SPONSOR_BALLOON_PRICE_PER_DAY,
-      donationCompletedAt: 0,
-    }));
-    sponsorDiagnosticCode.textContent = String(result.data.diagnosticCode || '발급되지 않음');
-    sponsorDonationStepMessage.textContent = '신청이 접수됐어요. ' + donorSoopId + ' 계정으로 관리자 방송국에 별풍선 ' + result.data.starBalloons.toLocaleString() + '개를 보내주세요. 실제 후원 후 완료 버튼을 누르면 운영자에게 전달되며, 운영자가 내역을 수동 확인해 처리합니다.';
-    submitSponsorBtn.classList.add('hidden');
-    sponsorDonationStep.classList.remove('hidden');
-  } catch (e) {
-    alert((e && e.message) || '신청 중 오류가 발생했어요.');
-  } finally {
-    submitSponsorBtn.disabled = false;
-  }
+document.getElementById('openCashChargeBtn').addEventListener('click', () => {
+  window.open(CASH_CHARGE_URL, '_blank', 'noopener');
 });
 
-openSponsorDonationBtn.addEventListener('click', () => {
-  window.open(SPONSOR_DONATION_URL, '_blank', 'noopener');
+// 로그인하면 계정이 바뀌며 새로고침될 수 있어, 입력한 내용을 탭에 잠시 남겨 두고 이어서 연다.
+function loginForSponsor() {
+  try {
+    sessionStorage.setItem(SPONSOR_DRAFT_KEY, JSON.stringify({
+      at: Date.now(), nickname: sponsorNicknameInput.value, soopId: sponsorSoopIdInput.value, days: sponsorDaysInput.value,
+    }));
+  } catch (_) { /* 저장소를 못 쓰면 다시 입력한다 */ }
+  window.closeSponsorModal();
+  seriesLogin.open({ then: resumeSponsorDraft });
+}
+function resumeSponsorDraft() {
+  let draft = null;
+  try { draft = JSON.parse(sessionStorage.getItem(SPONSOR_DRAFT_KEY) || 'null'); sessionStorage.removeItem(SPONSOR_DRAFT_KEY); } catch (_) { return; }
+  if (!draft || Date.now() - Number(draft.at) > 10 * 60 * 1000) return;
+  sponsorNicknameInput.value = String(draft.nickname || '');
+  sponsorSoopIdInput.value = String(draft.soopId || '');
+  sponsorDaysInput.value = String(draft.days || '1');
+  window.openSponsorModal();
+}
+
+// 로그인 뒤 새로고침된 경우와 다른 페이지의 '홍보 신청' 링크(?sponsor=1)에서 신청 창을 이어서 연다.
+let sponsorAutoOpenChecked = false;
+function openSponsorAfterSignIn() {
+  if (!sponsorModal.classList.contains('hidden')) window.openSponsorModal();
+  if (sponsorAutoOpenChecked) return;
+  sponsorAutoOpenChecked = true;
+  resumeSponsorDraft();
+  const url = new URL(window.location.href);
+  if (url.searchParams.get('sponsor') !== '1') return;
+  url.searchParams.delete('sponsor');
+  history.replaceState(history.state, '', url);
+  if (sponsorModal.classList.contains('hidden')) window.openSponsorModal();
+}
+
+async function sendSponsorRequest(saved) {
+  sponsorSubmitting = true;
+  updateSponsorCostPreview();
+  confirmSponsorDonationBtn.disabled = true;
+  try {
+    await submitLifeGameSponsorRequestFn({ nickname: saved.nickname, soopId: saved.soopId, days: saved.days, requestId: saved.requestId });
+    saved.submitted = true;
+    writeSponsorSaved(saved);
+    renderSponsorSaved(saved);
+  } catch (e) {
+    // 서버가 분명히 거절한 신청은 번호를 버리고, 결과를 모르는 오류는 같은 번호로 이어서 처리한다.
+    const code = String((e && e.code) || '').replace('functions/', '');
+    const refused = ['invalid-argument', 'failed-precondition', 'permission-denied', 'unauthenticated', 'already-exists', 'aborted', 'resource-exhausted'].includes(code);
+    if (refused) writeSponsorSaved(null);
+    renderSponsorSaved(refused ? null : saved);
+    alert((refused && e.message) || '신청 결과를 확인하지 못했어요. 잠시 후 이어서 신청해 주세요.');
+  } finally {
+    sponsorSubmitting = false;
+    updateSponsorCostPreview();
+  }
+}
+
+submitSponsorBtn.addEventListener('click', async () => {
+  if (sponsorSubmitting) return;
+  if (!sponsorAccountLinked) { loginForSponsor(); return; }
+  const nickname = sponsorNicknameInput.value.trim();
+  const soopId = sponsorSoopIdInput.value.trim().toLowerCase();
+  const days = readSponsorDays();
+  if (!nickname) { alert('닉네임을 입력해주세요.'); return; }
+  if (!/^[a-z0-9]{2,20}$/.test(soopId)) { alert('SOOP 아이디는 영문 소문자/숫자 2~20자로 입력해주세요.'); return; }
+  if (!days) { alert('노출 기간은 1~7일 사이로 입력해주세요.'); return; }
+  const cashAmount = days * SPONSOR_CASH_PER_DAY;
+  if (!confirm(nickname + ' (@' + soopId + ') 홍보를 ' + days + '일 신청할까요?\n통합 캐시 ' + cashAmount + '캐시가 바로 차감돼요.')) return;
+  const requestId = (crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''));
+  const saved = { cash: true, uid: currentUser.uid, requestId, nickname, soopId, days, cashAmount, submitted: false };
+  writeSponsorSaved(saved);
+  await sendSponsorRequest(saved);
 });
 
 confirmSponsorDonationBtn.addEventListener('click', async () => {
-  if (!pendingSponsorVerificationRequestId) return;
+  const saved = readSponsorSaved();
+  if (!saved || sponsorSubmitting) return;
+  if (saved.cash) { await sendSponsorRequest(saved); return; }
   confirmSponsorDonationBtn.disabled = true;
   try {
-    const result = await markLifeGameSponsorDonationCompleteFn({ requestId: pendingSponsorVerificationRequestId });
-    sponsorDonationStepMessage.textContent = '후원 완료 신고를 접수했어요. 운영자가 실제 SOOP 후원 내역을 수동 확인한 뒤 승인 또는 거절합니다.';
-    confirmSponsorDonationBtn.textContent = '후원 확인 대기 중';
-    confirmSponsorDonationBtn.disabled = true;
-    openSponsorDonationBtn.classList.add('hidden');
-    const savedPending = JSON.parse(localStorage.getItem(SPONSOR_PENDING_VERIFICATION_KEY) || '{}');
-    savedPending.donationCompletedAt = Number(result.data && result.data.donationCompletedAt) || Date.now();
-    localStorage.setItem(SPONSOR_PENDING_VERIFICATION_KEY, JSON.stringify(savedPending));
+    const result = await markLifeGameSponsorDonationCompleteFn({ requestId: saved.requestId });
+    saved.donationCompletedAt = Number(result.data && result.data.donationCompletedAt) || Date.now();
+    writeSponsorSaved(saved);
+    renderSponsorSaved(saved);
   } catch (e) {
-    alert((e && e.message) || '후원 완료를 접수하지 못했어요. 후원 내역이 있다면 다시 시도해주세요.');
+    alert((e && e.message) || '후원 완료를 접수하지 못했어요. 다시 시도해주세요.');
     confirmSponsorDonationBtn.disabled = false;
   }
 });
 
 async function refreshPendingSponsorStatus() {
-  if (!pendingSponsorVerificationRequestId || sponsorModal.classList.contains('hidden')) return;
-  const savedPending = JSON.parse(localStorage.getItem(SPONSOR_PENDING_VERIFICATION_KEY) || 'null');
-  if (!savedPending) return;
+  const saved = readSponsorSaved();
+  if (!saved || (saved.cash && !saved.submitted) || document.hidden || sponsorModal.classList.contains('hidden')) return;
   try {
-    const result = await getLifeGameSponsorRequestStatusFn({ requestId: pendingSponsorVerificationRequestId });
-    const status = String(result.data && result.data.status || '');
-    if (status !== 'approved' && status !== 'rejected') return;
-    sponsorDonationStepMessage.textContent = status === 'approved'
-      ? '운영자가 후원 내역을 확인해 스트리머 홍보 신청을 승인했어요.'
-      : '홍보 신청이 승인되지 않았어요. 내용을 확인한 뒤 다시 신청해주세요.';
-    openSponsorDonationBtn.classList.add('hidden');
-    confirmSponsorDonationBtn.classList.add('hidden');
-    restartSponsorRequestBtn.classList.remove('hidden');
+    const data = (await getLifeGameSponsorRequestStatusFn({ requestId: saved.requestId })).data || {};
+    if (data.status !== 'approved' && data.status !== 'rejected') return;
+    const endText = Number(data.endAt) > 0 ? ' ' + new Date(Number(data.endAt)).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + '까지 노출돼요.' : '';
+    showSponsorStatus(data.status === 'approved'
+      ? '🎉 홍보 신청이 승인됐어요.' + endText
+      : '홍보 신청이 승인되지 않았어요.' + (data.cash ? ' ' + Number(data.refundCash).toLocaleString() + '캐시를 모두 돌려드렸어요.' : ''), { restart: true });
     clearInterval(sponsorStatusPollTimer);
     sponsorStatusPollTimer = null;
   } catch (error) {
@@ -4205,21 +4319,11 @@ async function refreshPendingSponsorStatus() {
 }
 
 restartSponsorRequestBtn.addEventListener('click', () => {
-  localStorage.removeItem(SPONSOR_PENDING_VERIFICATION_KEY);
-  pendingSponsorVerificationRequestId = '';
-  sponsorDonationStep.classList.add('hidden');
-  submitSponsorBtn.classList.remove('hidden');
+  writeSponsorSaved(null);
   sponsorNicknameInput.value = '';
   sponsorSoopIdInput.value = '';
-  sponsorDonorSoopIdInput.value = '';
   sponsorDaysInput.value = '1';
-  restartSponsorRequestBtn.classList.add('hidden');
-  confirmSponsorDonationBtn.classList.remove('hidden');
-  confirmSponsorDonationBtn.disabled = false;
-  confirmSponsorDonationBtn.textContent = '후원 완료했어요';
-  openSponsorDonationBtn.classList.remove('hidden');
-  updateSponsorCostPreview();
-  updateSponsorProfilePreview();
+  showSponsorForm();
 });
 
 let mpMyLastVoteChoiceId = null;
